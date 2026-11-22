@@ -31,6 +31,15 @@ CREATE TABLE IF NOT EXISTS shipments (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_no TEXT NOT NULL UNIQUE REFERENCES batches(batch_no)
 );
+-- 退货登记：从一张已发货运单退回部分料，退回批的来源即该运单。
+-- 同一运单可分次退货，累计退回重量由登记事务校验不超过原发货批称重。
+CREATE TABLE IF NOT EXISTS returns (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment_id INTEGER NOT NULL REFERENCES shipments(id),
+    batch_no    TEXT NOT NULL UNIQUE REFERENCES batches(batch_no),
+    weight      INTEGER NOT NULL CHECK (weight > 0)
+);
+CREATE INDEX IF NOT EXISTS ix_returns_shipment ON returns(shipment_id);
 """
 
 

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 
 from .db import connect, init_db
-from .models import RegisterRequest
+from .models import RegisterRequest, ReturnRequest
 from .registry import ConflictError, register_documents
 from .state import load_state
 from .trace import build_trace
@@ -18,8 +18,9 @@ async def lifespan(_app):
 
 app = FastAPI(
     title="再生塑料发货追溯 API",
-    version="1.0.0",
-    description="登记进料批、工序投入产出批与整批发货；按不合格进料批追溯各已发批的可能含量。",
+    version="1.1.0",
+    description="登记进料批、工序投入产出批、整批发货与退货；"
+                "按不合格进料批追溯各已发货单的可能含量与收货方留存。",
     lifespan=lifespan,
 )
 
@@ -31,19 +32,31 @@ def health():
 
 @app.post("/api/documents", status_code=201)
 def post_documents(req: RegisterRequest):
-    """登记单据（进料/工序/发货）。同一请求内多张单据原子生效：
-    批号或重量冲突、形成循环、保存失败时整次不生效。"""
+    """登记单据（进料/工序/发货/退货）。同一请求内多张单据原子生效：
+    批号或重量冲突、退货累计超原发货称重、形成循环、保存失败时整次不生效。"""
     try:
         return register_documents(req.documents)
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
 
+@app.post("/api/returns", status_code=201)
+def post_return(req: ReturnRequest):
+    """登记一张退货单：填写原发货单号、新批号和退回重量（正整数克）。
+
+    同一发货单可分次退货，累计退回重量不得超过原发货称重；
+    退回批以原发货单为来源，可继续投料或发货。冲突时整次不生效。"""
+    try:
+        return register_documents([req.as_document()])
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
 @app.get("/api/trace/{batch_no}")
 def get_trace(batch_no: str):
-    """质检查询：输入不合格进料批号，返回各已发批可能含该料的
-    最少/最多克数（各附一份符合整条链称重记录的克数分配）；
-    上游有缺单的已发批返回待补批号。"""
+    """质检查询：输入不合格进料批号，返回每张已发货单可能含该料的
+    发出克数与收货方留存克数的上下界（每个极值各附一份符合整条链称重
+    记录的克数分配）；上游有缺单的发货单返回待补批号。"""
     conn = connect()
     try:
         state = load_state(conn)
@@ -86,6 +99,11 @@ def get_batch(batch_no: str):
         source = {"type": "incoming"}
     elif batch_no in src_proc:
         source = {"type": "process", "process_id": src_proc[batch_no]}
+    elif batch_no in state.returns:
+        ret = state.returns[batch_no]
+        source = {"type": "return", "return_id": ret["id"],
+                  "shipment_id": ret["shipment_id"],
+                  "shipment_batch": state.shipment_batches.get(ret["shipment_id"])}
     else:
         source = {"type": "missing"}
     if batch_no in dest_proc:
@@ -126,5 +144,29 @@ def list_shipments():
         state = load_state(conn)
     finally:
         conn.close()
-    return {"shipments": [{"shipment_id": sid, "batch_no": b, "weight": state.weights[b]}
-                          for b, sid in sorted(state.shipments.items())]}
+    returned = state.returned_weight()
+    return {"shipments": [
+        {"shipment_id": sid, "batch_no": b, "weight": state.weights[b],
+         "returned_grams": returned.get(sid, 0),
+         "retained_grams": state.weights[b] - returned.get(sid, 0)}
+        for b, sid in sorted(state.shipments.items(), key=lambda kv: kv[1])
+    ]}
+
+
+@app.get("/api/returns")
+def list_returns():
+    conn = connect()
+    try:
+        state = load_state(conn)
+    finally:
+        conn.close()
+    rows = []
+    for b, r in sorted(state.returns.items(), key=lambda kv: kv[1]["id"]):
+        rows.append({
+            "return_id": r["id"],
+            "batch_no": b,
+            "weight": r["weight"],
+            "shipment_id": r["shipment_id"],
+            "shipment_batch": state.shipment_batches.get(r["shipment_id"]),
+        })
+    return {"returns": rows}
